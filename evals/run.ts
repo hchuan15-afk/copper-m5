@@ -4,6 +4,7 @@
 // grade it, and keep the scores in Langfuse.
 import type { AiCallRow } from "@/lib/ai/call";
 import {
+  type Experiment,
   isLangfuseConfigured,
   langfuseApi,
   langfuseBaseUrl,
@@ -59,7 +60,8 @@ async function withCallLog<T>(run: () => Promise<T>) {
   }
 }
 
-async function ensureDataset() {
+/** Creates or updates the dataset and its items. Returns the dataset's id. */
+async function ensureDataset(): Promise<string | undefined> {
   if (!isLangfuseConfigured()) return;
   const body = {
     name: DATASET,
@@ -80,12 +82,17 @@ async function ensureDataset() {
         metadata: { mustCall: item.mustCall, mustNotCall: item.mustNotCall },
       },
     });
+  return (await datasetInfo())?.datasetId;
 }
+
+/** The experiment (dataset run) every answer in this eval run belongs to. */
+type Run = Omit<Experiment, "itemId" | "expectedOutput">;
 
 async function runItem(
   item: GoldenItem,
   agents: Agents,
   runName: string,
+  run?: Run,
 ): Promise<ItemResult> {
   const ask = async () => {
     const started = performance.now();
@@ -97,6 +104,12 @@ async function runItem(
         agents,
         sessionId: runName,
         tags: ["eval", `eval:${item.id}`],
+        // Links this answer to its dataset item in the Langfuse experiment.
+        experiment: run && {
+          ...run,
+          itemId: `golden-${item.id}`,
+          expectedOutput: item.expected,
+        },
       });
       return { final: await finalValue(progress), traceId };
     });
@@ -163,15 +176,6 @@ async function runItem(
         check.problems.join("; ") || undefined,
       );
       await scoreTrace(traceId, "pass", pass ? 1 : 0, reason);
-      await langfuseApi("/dataset-run-items", {
-        body: {
-          runName,
-          runDescription: LABELS[agents],
-          datasetItemId: `golden-${item.id}`,
-          traceId,
-          metadata: { agents },
-        },
-      });
     } catch (error) {
       console.error(
         "[eval] Langfuse:",
@@ -195,8 +199,8 @@ async function runItem(
   };
 }
 
-/** Langfuse's page for the dataset, where the runs can be compared. */
-async function datasetUrl(): Promise<string | null> {
+/** The dataset's id, and its Experiments page where the runs are compared. */
+async function datasetInfo() {
   if (!isLangfuseConfigured()) return null;
   try {
     const projects = await langfuseApi<{ data: { id: string }[] }>("/projects");
@@ -204,7 +208,10 @@ async function datasetUrl(): Promise<string | null> {
     const dataset = await langfuseApi<{ id: string }>(`/v2${path}`).catch(() =>
       langfuseApi<{ id: string }>(path),
     );
-    return `${langfuseBaseUrl()}/project/${projects.data[0].id}/datasets/${dataset.id}`;
+    return {
+      datasetId: dataset.id,
+      url: `${langfuseBaseUrl()}/project/${projects.data[0].id}/datasets/${dataset.id}/experiments`,
+    };
   } catch {
     return null;
   }
@@ -217,18 +224,28 @@ export async function runEval(agents: Agents) {
   // Free Gemini keys allow a few requests a minute: pause between questions.
   const pause = Number(process.env.EVAL_PAUSE_MS ?? 10_000);
 
-  await ensureDataset().catch((error) =>
+  const datasetId = await ensureDataset().catch((error) => {
     console.error(
       "[eval] Langfuse dataset:",
       error instanceof Error ? error.message : error,
-    ),
-  );
+    );
+    return undefined;
+  });
+  const run: Run | undefined = datasetId
+    ? {
+        id: crypto.randomUUID(),
+        name: runName,
+        description: LABELS[agents],
+        datasetId,
+        metadata: { agents, model: process.env.AI_MODEL || "default" },
+      }
+    : undefined;
   const results: ItemResult[] = [];
   // EVAL_ONLY=refund-over-limit runs just that question (for a quick check).
   const only = process.env.EVAL_ONLY?.split(",");
   for (const item of GOLDEN_SET.filter((i) => !only || only.includes(i.id))) {
     if (results.length) await sleep(pause);
-    const result = await runItem(item, agents, runName);
+    const result = await runItem(item, agents, runName, run);
     console.info(
       `[eval] ${agents} ${item.id}: ${result.pass ? "PASS" : "FAIL"} (${result.score}) ${result.reason}`,
     );
@@ -256,7 +273,7 @@ export async function runEval(agents: Agents) {
     avgCostUsd: round(sum((r) => r.costUsd) / total, 6),
     avgTokens: Math.round(sum((r) => r.tokens) / total),
     avgSeconds: round(sum((r) => r.seconds) / total, 1),
-    datasetUrl: await datasetUrl(),
+    datasetUrl: (await datasetInfo())?.url ?? null,
     results,
   };
   return { ...summary, markdown: markdownOf(summary) };

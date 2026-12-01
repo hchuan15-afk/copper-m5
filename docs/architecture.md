@@ -179,8 +179,9 @@ golden-set eval, and `main` only takes pull requests whose checks pass. Every
 chat turn is a Langfuse trace. An AI judge grades Ask Copper on a golden set,
 and the same set runs on the two agents and on a single support agent.
 
-**Tracing (`lib/ai/langfuse.ts`):** a small client for Langfuse's public REST
-API (no SDK). `askCopper` opens a trace per turn (tags `multi-agent` or
+**Tracing (`lib/ai/langfuse.ts`):** sends OpenTelemetry spans with
+`langfuse.*` attributes to Langfuse's `/api/public/otel/v1/traces` (no SDK;
+Langfuse Cloud switched off its older ingestion API on 2026-11-16). `askCopper` opens a trace per turn (tags `multi-agent` or
 `single-agent`, a session per chat), an `agent` step per agent, and an
 `event` per handoff. `lib/ai/call.ts` records every model call made inside a
 trace as a `generation` (model, tokens, cost from `lib/ai/pricing.ts`, time)
@@ -196,8 +197,10 @@ uses the two agents by default.
 answer does; `judge.ts` is the AI judge (Gemini through `callObject`, its own
 `eval-judge` trace) plus code checks for required and forbidden tools;
 `run.ts` asks each question, then scores the answer's trace in Langfuse
-(`judge`, `tools-ok`, `pass`) and links it to a run of the Langfuse dataset
-`copper-golden-set`, so runs can be compared there. `npm run eval` runs both
+(`judge`, `tools-ok`, `pass`). Each run is a Langfuse experiment on the dataset
+`copper-golden-set` (`langfuse.experiment.*` attributes on the answer's
+trace), so the runs' pass rate, cost and latency compare side by side on the
+dataset's Experiments page. `npm run eval` runs both
 versions (`eval:multi`, `eval:single` for one). It isn't part of `npm test`.
 
 **CI (`.github/workflows/ci.yml`):** `check` (lint, typecheck, tests, build on

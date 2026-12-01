@@ -222,6 +222,37 @@ describe("Langfuse tracing", () => {
     });
   });
 
+  it("links an eval answer to its dataset item (a Langfuse experiment)", async () => {
+    const { sent } = mockLangfuse();
+    const { Trace } = await import("@/lib/ai/langfuse");
+    const trace = new Trace({
+      name: "ask-copper",
+      experiment: {
+        id: "run-1",
+        name: "multi-agent run",
+        datasetId: "ds-1",
+        itemId: "golden-refund-over-limit",
+        expectedOutput: "Says a supervisor will review it.",
+      },
+    });
+    trace.observe({ type: "agent", name: "Copper" });
+    await trace.flush();
+    const spans = sent[0].resourceSpans[0].scopeSpans[0].spans;
+    const root = spans.find((s) => !s.parentSpanId)!;
+    expect(attr(root, "langfuse.experiment.item.id")).toBe(
+      "golden-refund-over-limit",
+    );
+    expect(attr(root, "langfuse.experiment.item.root_observation_id")).toBe(
+      root.spanId,
+    );
+    for (const span of spans) {
+      expect(attr(span, "langfuse.experiment.id")).toBe("run-1");
+      expect(attr(span, "langfuse.experiment.dataset.id")).toBe("ds-1");
+    }
+    const child = spans.find((s) => s.parentSpanId)!;
+    expect(attr(child, "langfuse.experiment.item.id")).toBeUndefined();
+  });
+
   it("without Langfuse keys, nothing is sent", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);

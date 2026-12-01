@@ -78,6 +78,21 @@ export type ObservationOptions = {
   costUsd?: number;
 };
 
+/**
+ * An eval run in Langfuse (an "experiment" on a dataset): each golden-set
+ * answer is one trace, linked to its dataset item, so the runs can be
+ * compared on the dataset's Experiments page.
+ */
+export type Experiment = {
+  id: string;
+  name: string;
+  description?: string;
+  datasetId: string;
+  itemId: string;
+  expectedOutput?: unknown;
+  metadata?: Record<string, unknown>;
+};
+
 export type TraceOptions = {
   name: string;
   input?: unknown;
@@ -85,6 +100,7 @@ export type TraceOptions = {
   userId?: string;
   tags?: string[];
   metadata?: Record<string, unknown>;
+  experiment?: Experiment;
 };
 
 /** One OTLP attribute value (OTLP/JSON encoding). */
@@ -168,6 +184,38 @@ export class Trace {
       ...attribute("langfuse.trace.tags", o.tags),
       ...attribute("langfuse.trace.public", o.public),
       ...metadataAttributes("langfuse.trace.metadata", o.metadata),
+      // The run this trace belongs to, on every step (like OTel baggage).
+      ...(o.experiment
+        ? [
+            ...attribute("langfuse.experiment.id", o.experiment.id),
+            ...attribute("langfuse.experiment.name", o.experiment.name),
+            ...attribute(
+              "langfuse.experiment.dataset.id",
+              o.experiment.datasetId,
+            ),
+            ...metadataAttributes(
+              "langfuse.experiment.metadata",
+              o.experiment.metadata,
+            ),
+          ]
+        : []),
+    ];
+  }
+
+  /** On the root step only: which dataset item this trace answers. */
+  private experimentItemAttributes() {
+    const e = this.options.experiment;
+    if (!e) return [];
+    return [
+      ...attribute("langfuse.experiment.item.id", e.itemId),
+      ...attribute("langfuse.experiment.item.root_observation_id", this.rootId),
+      ...attribute(
+        "langfuse.experiment.item.expected_output",
+        e.expectedOutput === undefined
+          ? undefined
+          : JSON.stringify(e.expectedOutput),
+      ),
+      ...attribute("langfuse.experiment.description", e.description),
     ];
   }
 
@@ -261,6 +309,7 @@ export class Trace {
       },
       true,
     );
+    root.attributes.push(...this.experimentItemAttributes());
     // Every step now carries the trace's final name, tags and metadata.
     const traceAttributes = this.traceAttributes();
     const keys = new Set(traceAttributes.map((a) => a.key));

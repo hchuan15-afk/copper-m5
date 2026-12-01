@@ -15,7 +15,7 @@
 // support agent with every tool and no handoff (the evals compare the two).
 import { hasToolCall, stepCountIs } from "ai";
 import { callStream, THOUGHT_SUMMARIES } from "@/lib/ai/call";
-import { Trace } from "@/lib/ai/langfuse";
+import { type Experiment, Trace } from "@/lib/ai/langfuse";
 import { createLive, type Live } from "@/lib/ai/live";
 import {
   COPPER_HANDOFF,
@@ -52,6 +52,8 @@ export type AskCopperRequest = {
   sessionId?: string;
   /** Extra Langfuse tags, like "eval". */
   tags?: string[];
+  /** Evals only: the Langfuse dataset run and item this answer belongs to. */
+  experiment?: Experiment;
 };
 
 export type AskCopperResult = {
@@ -139,6 +141,7 @@ export async function askCopper({
   agents = defaultAgents(),
   sessionId,
   tags = [],
+  experiment,
 }: AskCopperRequest): Promise<AskCopperResult> {
   const { live, update, done } = createLive<Progress>();
   const single = agents === "single" && Boolean(desk) && useTools;
@@ -157,6 +160,7 @@ export async function askCopper({
       ...tags,
     ],
     metadata: { agents: single ? "single" : "multi", useTools },
+    experiment,
   });
   const progress: Progress = {
     steps: [],
