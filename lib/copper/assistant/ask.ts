@@ -9,18 +9,26 @@
 // talking. Copper can hand the conversation to the Refund agent, a second
 // agent with its own instructions and tools, and the Refund agent can hand it
 // back. The agent that ends the turn answers the next message too.
+// Module 5: each turn is a Langfuse trace (lib/ai/langfuse.ts): one step per
+// agent, with its model calls (tokens, cost, time) and tool calls inside, and
+// each handoff. `agents: "single"` runs the single-agent version instead: one
+// support agent with every tool and no handoff (the evals compare the two).
 import { hasToolCall, stepCountIs } from "ai";
 import { callStream, THOUGHT_SUMMARIES } from "@/lib/ai/call";
+import { Trace } from "@/lib/ai/langfuse";
 import { createLive, type Live } from "@/lib/ai/live";
 import {
   COPPER_HANDOFF,
   COPPER_INSTRUCTIONS,
   REFUND_AGENT_INSTRUCTIONS,
+  SUPPORT_AGENT_INSTRUCTIONS,
 } from "@/lib/copper/assistant/instructions";
-import type {
-  Agent,
-  Progress,
-  ToolStep,
+import {
+  type Agent,
+  AGENT_NAMES,
+  type Agents,
+  type Progress,
+  type ToolStep,
 } from "@/lib/copper/assistant/progress";
 import {
   copperTools,
@@ -38,9 +46,24 @@ export type AskCopperRequest = {
   desk?: Desk;
   /** Who answers first: whoever ended the last turn. Copper by default. */
   agent?: Agent;
+  /** Module 5: two agents (the default) or the single-agent version. */
+  agents?: Agents;
+  /** Groups a chat's turns into one Langfuse session. */
+  sessionId?: string;
+  /** Extra Langfuse tags, like "eval". */
+  tags?: string[];
 };
 
-export type AskCopperResult = { progress: Live<Progress> };
+export type AskCopperResult = {
+  progress: Live<Progress>;
+  /** The Langfuse trace for this turn. */
+  traceId: string;
+};
+
+/** COPPER_AGENTS=single makes the app use the single-agent version. */
+function defaultAgents(): Agents {
+  return process.env.COPPER_AGENTS === "single" ? "single" : "multi";
+}
 
 /** At most this many model steps (tool calls plus the reply) per agent. */
 const MAX_STEPS = 5;
@@ -62,10 +85,28 @@ const STOP = [
 const SORRY = "Sorry, something went wrong on my end. Please try again.";
 
 /** One agent's call: its instructions and only its own tools. */
-function agentCall(agent: Agent, messages: ChatMessage[], desk?: Desk) {
+function agentCall(
+  agent: Agent,
+  messages: ChatMessage[],
+  desk: Desk | undefined,
+  trace: { trace: Trace; parentId: string },
+) {
+  if (agent === "support" && desk) {
+    const { get_orders, request_refund } = refundAgentTools(desk);
+    return callStream(
+      { module: 5, feature: "support-agent", trace },
+      {
+        messages,
+        providerOptions: THOUGHT_SUMMARIES,
+        instructions: SUPPORT_AGENT_INSTRUCTIONS,
+        tools: { ...copperTools, get_orders, request_refund },
+        stopWhen: STOP,
+      },
+    );
+  }
   if (agent === "refund" && desk)
     return callStream(
-      { module: 4, feature: "refund-agent" },
+      { module: 4, feature: "refund-agent", trace },
       {
         messages,
         providerOptions: THOUGHT_SUMMARIES,
@@ -75,7 +116,7 @@ function agentCall(agent: Agent, messages: ChatMessage[], desk?: Desk) {
       },
     );
   return callStream(
-    { module: 2, feature: "ask-copper" },
+    { module: 2, feature: "ask-copper", trace },
     {
       messages,
       providerOptions: THOUGHT_SUMMARIES,
@@ -95,9 +136,28 @@ export async function askCopper({
   useTools,
   desk,
   agent = "copper",
+  agents = defaultAgents(),
+  sessionId,
+  tags = [],
 }: AskCopperRequest): Promise<AskCopperResult> {
   const { live, update, done } = createLive<Progress>();
-  const first: Agent = desk && useTools ? agent : "copper";
+  const single = agents === "single" && Boolean(desk) && useTools;
+  const first: Agent = single
+    ? "support"
+    : desk && useTools && agent !== "support"
+      ? agent
+      : "copper";
+  const trace = new Trace({
+    name: "ask-copper",
+    input: messages.at(-1)?.content ?? "",
+    sessionId,
+    tags: [
+      useTools ? (single ? "single-agent" : "multi-agent") : "no-tools",
+      desk ? "support-page" : "home-page",
+      ...tags,
+    ],
+    metadata: { agents: single ? "single" : "multi", useTools },
+  });
   const progress: Progress = {
     steps: [],
     reply: "",
@@ -196,21 +256,52 @@ export async function askCopper({
       if (!useTools) {
         // Without tools, send no instructions either: "always use your
         // tools" with no tools makes the model answer with nothing.
-        await follow(
-          "copper",
-          callStream(
-            { module: 2, feature: "ask-copper" },
-            { messages, providerOptions: THOUGHT_SUMMARIES },
-          ),
-        );
+        const span = trace.start({ type: "agent", name: "Copper (no tools)" });
+        try {
+          await follow(
+            "copper",
+            callStream(
+              {
+                module: 2,
+                feature: "ask-copper",
+                trace: { trace, parentId: span.id },
+              },
+              { messages, providerOptions: THOUGHT_SUMMARIES },
+            ),
+          );
+        } finally {
+          span.end({ output: progress.reply });
+        }
       } else {
         let current = first;
         for (let handoffs = 0; ; handoffs++) {
-          const next = await follow(
-            current,
-            agentCall(current, messages, desk),
-          );
+          const span = trace.start({
+            type: "agent",
+            name: AGENT_NAMES[current],
+            input: messages.at(-1),
+          });
+          let next: Agent | undefined;
+          try {
+            next = await follow(
+              current,
+              agentCall(current, messages, desk, {
+                trace,
+                parentId: span.id,
+              }),
+            );
+          } finally {
+            span.end({
+              output:
+                progress.reply ||
+                (next ? `Handed to the ${AGENT_NAMES[next]}` : ""),
+            });
+          }
           if (!next || next === current || handoffs >= MAX_HANDOFFS) break;
+          trace.observe({
+            type: "event",
+            name: `handoff: ${AGENT_NAMES[current]} to ${AGENT_NAMES[next]}`,
+            metadata: { from: current, to: next },
+          });
           progress.steps.push({ type: "handoff", from: current, to: next });
           progress.agent = current = next;
           progress.reply = "";
@@ -220,12 +311,28 @@ export async function askCopper({
       }
       progress.status = "done";
       if (!progress.reply.trim()) progress.reply = SORRY;
-    } catch {
+    } catch (error) {
+      console.error("[ask-copper]", error);
       progress.status = "error";
       if (!progress.reply.trim()) progress.reply = SORRY;
     }
+    // Which agent answered and which tools ran, on the trace itself.
+    trace.update({
+      output: progress.reply,
+      metadata: {
+        agents: single ? "single" : "multi",
+        answeredBy: AGENT_NAMES[progress.agent ?? "copper"],
+        handoffs: progress.steps.filter((s) => s.type === "handoff").length,
+        tools: progress.steps.flatMap((s) =>
+          s.type === "tool" ? [s.name] : [],
+        ),
+        status: progress.status,
+      },
+    });
+    // Sent before the turn ends, so it isn't lost when the server stops.
+    await trace.flush();
     done(snapshot());
   })();
 
-  return { progress: live };
+  return { progress: live, traceId: trace.id };
 }
