@@ -1,7 +1,10 @@
 name: CI
 
+# Module 5: every pull request runs the tests and the golden-set eval. main
+# is protected: a pull request can be merged only when these checks pass.
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
@@ -23,3 +26,52 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  # The app as it ships (Copper + the Refund agent), graded by the AI judge.
+  # Fails below an 80% pass rate. Scores: this job's summary, the notes on the
+  # pull request's checks, and Langfuse (dataset "copper-golden-set").
+  eval:
+    name: eval (multi agent)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+      AI_MODEL: ${{ secrets.AI_MODEL }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      LANGFUSE_BASE_URL: ${{ secrets.LANGFUSE_BASE_URL }}
+      EVAL_AGENTS: multi
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run eval
+
+  # The same golden set on one support agent with every tool, to compare in
+  # Langfuse. It doesn't block merging: it isn't what the app ships.
+  eval-single:
+    name: eval (single agent, comparison)
+    needs: eval
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      GOOGLE_GENERATIVE_AI_API_KEY: ${{ secrets.GOOGLE_GENERATIVE_AI_API_KEY }}
+      AI_MODEL: ${{ secrets.AI_MODEL }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      LANGFUSE_BASE_URL: ${{ secrets.LANGFUSE_BASE_URL }}
+      EVAL_AGENTS: single
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run eval

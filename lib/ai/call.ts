@@ -8,11 +8,15 @@ import {
   MODELS,
   type ModelId,
 } from "@/lib/ai/models";
+import type { TraceParent } from "@/lib/ai/langfuse";
 import { costUsd } from "@/lib/ai/pricing";
 
 // Every model call in the app goes through this file, so each one is logged
 // with its tokens, cost and how long it took. The log goes to the terminal
 // running the app, as a line starting "[ai_calls]".
+// Module 5: a call made inside a Langfuse trace (info.trace) is also recorded
+// there as a "generation", with its model, tokens, cost and time, and each
+// tool the model ran is recorded as a "tool" step.
 
 export class AiNotConfiguredError extends Error {
   constructor() {
@@ -28,7 +32,13 @@ export function isAiConfigured(): boolean {
 }
 
 /** Which module and feature made the call, for the ai_calls log. */
-export type CallInfo = { module: number; feature: string; model?: ModelId };
+export type CallInfo = {
+  module: number;
+  feature: string;
+  model?: ModelId;
+  /** Module 5: the Langfuse trace (and step) this call belongs to. */
+  trace?: TraceParent;
+};
 
 // Omit that keeps generateText's "prompt or messages" union intact.
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
@@ -73,6 +83,40 @@ async function logCall(row: AiCallRow): Promise<void> {
 
 type Usage = { inputTokens?: number; outputTokens?: number };
 
+/** Records one model call in the Langfuse trace, if there is one. */
+function traceGeneration(
+  info: CallInfo,
+  model: ModelId,
+  call: {
+    name?: string;
+    startTime: Date;
+    input?: unknown;
+    output?: unknown;
+    usage?: Usage;
+    ok?: boolean;
+    error?: unknown;
+  },
+) {
+  if (!info.trace) return;
+  const input = call.usage?.inputTokens ?? 0;
+  const output = call.usage?.outputTokens ?? 0;
+  info.trace.trace.observe({
+    type: "generation",
+    name: call.name ?? info.feature,
+    parentId: info.trace.parentId,
+    model: model.replace(/^google\//, ""),
+    startTime: call.startTime,
+    endTime: new Date(),
+    input: call.input,
+    output: call.output,
+    usage: call.usage ? { input, output, total: input + output } : undefined,
+    costUsd: call.usage ? costUsd(model, input, output) : undefined,
+    metadata: { module: info.module, feature: info.feature },
+    level: call.ok === false ? "ERROR" : undefined,
+    statusMessage: call.error instanceof Error ? call.error.message : undefined,
+  });
+}
+
 /** Builds the ai_calls row for a call that started at `started`. */
 function rowFor(info: CallInfo, model: ModelId, started: number) {
   return (ok: boolean, usage?: Usage): AiCallRow => {
@@ -98,23 +142,57 @@ function rowFor(info: CallInfo, model: ModelId, started: number) {
 async function tracked<T extends { usage: Usage }>(
   info: CallInfo,
   run: (model: ModelId) => Promise<T>,
+  traceInput?: unknown,
 ): Promise<T> {
   const model = info.model ?? defaultModel();
   const row = rowFor(info, model, performance.now());
+  const startTime = new Date();
   try {
     const result = await run(model);
     await logCall(row(true, result.usage));
+    traceGeneration(info, model, {
+      startTime,
+      input: traceInput,
+      output:
+        (result as { output?: unknown; text?: string }).output ??
+        (result as { text?: string }).text,
+      usage: result.usage,
+    });
     return result;
   } catch (error) {
-    if (!(error instanceof AiNotConfiguredError)) await logCall(row(false));
+    if (!(error instanceof AiNotConfiguredError)) {
+      await logCall(row(false));
+      traceGeneration(info, model, {
+        startTime,
+        input: traceInput,
+        ok: false,
+        error,
+      });
+    }
     throw error;
   }
 }
 
+/** What a call was asked, for the Langfuse trace. */
+function promptOf(options: {
+  instructions?: unknown;
+  system?: unknown;
+  prompt?: unknown;
+  messages?: unknown;
+}) {
+  return {
+    instructions: options.instructions ?? options.system,
+    prompt: options.prompt,
+    messages: options.messages,
+  };
+}
+
 /** Generates text. Example: callText({ module: 3, feature: "support-answer" }, { prompt }) */
 export async function callText(info: CallInfo, options: TextOptions) {
-  return tracked(info, (model) =>
-    generateText({ ...options, model: languageModel(model) }),
+  return tracked(
+    info,
+    (model) => generateText({ ...options, model: languageModel(model) }),
+    promptOf(options),
   );
 }
 
@@ -124,12 +202,15 @@ export async function callObject<Schema extends z.ZodType>(
   options: TextOptions & { schema: Schema },
 ) {
   const { schema, ...rest } = options;
-  const result = await tracked(info, (model) =>
-    generateText({
-      ...rest,
-      model: languageModel(model),
-      output: Output.object({ schema }),
-    }),
+  const result = await tracked(
+    info,
+    (model) =>
+      generateText({
+        ...rest,
+        model: languageModel(model),
+        output: Output.object({ schema }),
+      }),
+    promptOf(rest),
   );
   // Spreading `rest` loses generateText's output type; Output.object has
   // already validated it against `schema`, so restore the type here.
@@ -187,9 +268,50 @@ type StreamOptions = DistributiveOmit<
 export function callStream(info: CallInfo, options: StreamOptions) {
   const model = info.model ?? defaultModel();
   const row = rowFor(info, model, performance.now());
+  // Module 5: each step (one model call) is a generation in the trace, and
+  // each tool it ran is a tool step, both inside the agent's step.
+  let stepStart = new Date();
   return streamText({
     ...options,
     model: languageModel(model),
+    onStepEnd: (step) => {
+      traceGeneration(info, model, {
+        name: `${info.feature} (step ${step.stepNumber + 1})`,
+        startTime: stepStart,
+        input:
+          step.stepNumber === 0
+            ? promptOf(options)
+            : { note: "Same conversation plus the tool results above." },
+        output: {
+          text: step.text || undefined,
+          toolCalls: step.toolCalls.map((c) => ({
+            name: c.toolName,
+            input: c.input,
+          })),
+        },
+        usage: step.usage,
+      });
+      stepStart = new Date();
+    },
+    onToolExecutionEnd: (event) => {
+      if (!info.trace) return;
+      const out = event.toolOutput as {
+        type: string;
+        output?: unknown;
+        error?: unknown;
+      };
+      const failed = out.type === "tool-error";
+      info.trace.trace.observe({
+        type: "tool",
+        name: event.toolCall.toolName,
+        parentId: info.trace.parentId,
+        startTime: new Date(Date.now() - event.toolExecutionMs),
+        endTime: new Date(),
+        input: event.toolCall.input,
+        output: failed ? String(out.error) : out.output,
+        level: failed ? "ERROR" : undefined,
+      });
+    },
     onFinish: ({ totalUsage }) => logCall(row(true, totalUsage)),
     onError: () => logCall(row(false)),
   });

@@ -171,3 +171,46 @@ the tests and a golden-set evaluation with an AI judge run in GitHub Actions
 on every pull request, with `main` protected; every AI call is traced in
 Langfuse; and one support agent that does everything is compared with the two
 agents on the same golden set. Langfuse is the only eval and monitoring tool.
+
+## Module 5: Safe to ship (CI, Langfuse tracing, AI-judge evals, single vs multi agent)
+
+**Summary:** Every pull request runs the tests on three systems and the
+golden-set eval, and `main` only takes pull requests whose checks pass. Every
+chat turn is a Langfuse trace. An AI judge grades Ask Copper on a golden set,
+and the same set runs on the two agents and on a single support agent.
+
+**Tracing (`lib/ai/langfuse.ts`):** sends OpenTelemetry spans with
+`langfuse.*` attributes to Langfuse's `/api/public/otel/v1/traces` (no SDK;
+Langfuse Cloud switched off its older ingestion API on 2026-11-16). `askCopper` opens a trace per turn (tags `multi-agent` or
+`single-agent`, a session per chat), an `agent` step per agent, and an
+`event` per handoff. `lib/ai/call.ts` records every model call made inside a
+trace as a `generation` (model, tokens, cost from `lib/ai/pricing.ts`, time)
+and every tool run as a `tool` step. The events are sent in one request
+before the turn ends. Without the keys nothing is sent.
+
+**Single agent:** `askCopper({ agents: "single" })` (or `COPPER_AGENTS=single`)
+runs one "Support agent" with `SUPPORT_AGENT_INSTRUCTIONS` and every tool
+(Copper's plus `get_orders` and `request_refund`), and no handoff. The app
+uses the two agents by default.
+
+**Evals (`evals/`):** `golden-set.ts` holds the questions and what a good
+answer does; `judge.ts` is the AI judge (Gemini through `callObject`, its own
+`eval-judge` trace) plus code checks for required and forbidden tools;
+`run.ts` asks each question, then scores the answer's trace in Langfuse
+(`judge`, `tools-ok`, `pass`). Each run is a Langfuse experiment on the dataset
+`copper-golden-set` (`langfuse.experiment.*` attributes on the answer's
+trace), so the runs' pass rate, cost and latency compare side by side on the
+dataset's Experiments page. `npm run eval` runs both
+versions (`eval:multi`, `eval:single` for one). It isn't part of `npm test`.
+
+**CI (`.github/workflows/ci.yml`):** `check` (lint, typecheck, tests, build on
+Linux, macOS and Windows) and `eval (multi agent)` must pass to merge; it
+fails below an 80% pass rate (`EVAL_MIN_PASS_RATE`) and writes the scores to
+the job summary and as notes on the checks. `eval (single agent, comparison)`
+runs after it and never blocks. Keys are Actions secrets:
+`GOOGLE_GENERATIVE_AI_API_KEY`, `AI_MODEL`, `LANGFUSE_PUBLIC_KEY`,
+`LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL`.
+
+**Risks:** the judge is a model too, so a borderline answer can flip between
+runs; the 80% bar leaves room for that. Free Gemini keys have small daily
+limits, so each eval run pauses between questions.
